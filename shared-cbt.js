@@ -3,7 +3,7 @@
 // ============================================================================
 // ISI KREDENSIAL SUPABASE ANDA DI BAWAH INI (Dari Supabase: Project Settings -> API)
 const SUPABASE_URL = 'https://lvogtlqzvwzrauxkfzqv.supabase.co';
-const SUPABASE_ANON_KEY = 'sb_publishable_m27P6QHsxEMhUaV4l6ysgg_pkN15n5c';
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imx2b2d0bHF6dnd6cmF1eGtmenF2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU5ODA0MDMsImV4cCI6MjExMTU1NjQwM30.YY0Uj4xZE6CKeyo48hCKq7sZHxfKuYcE3EaykzGYWi8';
 
 const CACHE_KEY = 'CBT_SRT68_SMP_7_8A_V4_6';
 const CLASSES_META_KEY = 'CBT_SRT68_SMP_7_8A_V4_5_CLASSES';
