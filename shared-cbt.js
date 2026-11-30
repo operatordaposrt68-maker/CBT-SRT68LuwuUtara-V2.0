@@ -1226,8 +1226,26 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof renderItemAnalysis === 'function') renderItemAnalysis();
     if (typeof renderWaliKelasRekap === 'function') renderWaliKelasRekap();
   };
+
+  const currentPage = (window.location.pathname.split('/').pop() || 'index.html').toLowerCase();
+
+  // Halaman ujian peserta & proctoring sudah punya mekanisme sync ringan sendiri,
+  // jadi jangan jalankan full-sync 6 tabel berulang-ulang di sana.
+  if (currentPage === '3-ujian-peserta.html' || currentPage === '4-proctoring-pengawas.html') {
+    return;
+  }
+
+  // Untuk halaman admin/guru/rekap: muat penuh 1x di awal, lalu polling ringan (hanya sesi & token) tiap 15 detik
   syncFromMySQL(refreshAllViews);
-  setInterval(() => syncFromMySQL(refreshAllViews), 3000);
+  setInterval(() => {
+    if (document.hidden) return; // Jeda otomatis jika tab sedang tidak aktif/diminimize
+    syncSessionsForProctor(() => {
+      if (typeof renderProctoring === 'function') renderProctoring();
+      if (typeof renderGrades === 'function') renderGrades();
+      if (typeof renderItemAnalysis === 'function') renderItemAnalysis();
+      if (typeof renderWaliKelasRekap === 'function') renderWaliKelasRekap();
+    });
+  }, 15000);
 });
 
 // ============================================================================
