@@ -51,7 +51,7 @@ let DB_CACHE = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null') || {
     shuffleQuestions: true,
     shuffleOptions: true,
     showReviewAfterSubmit: true,
-    maxViolations: 3,
+    maxViolations: 0,
     subjectsList: [...DEFAULT_OFFICIAL_SUBJECTS],
     subjectsMeta: { ...DEFAULT_OFFICIAL_SUBJECTS_META }
   },
@@ -81,7 +81,7 @@ let DB_CACHE = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null') || {
 };
 
 if (DB_CACHE && DB_CACHE.settings) {
-  DB_CACHE.settings.maxViolations = 3;
+  DB_CACHE.settings.maxViolations = 0;
 }
 if (!Array.isArray(DB_CACHE.classesList)) {
   DB_CACHE.classesList = loadSavedClassesMeta();
@@ -118,10 +118,14 @@ function sbHeaders(extra = {}) {
   };
 }
 
-// Pengunci operasi mutasi cloud agar polling 3 detik tidak menimpa data yang baru dihapus/diubah
+// Pengunci operasi mutasi cloud & pencegah request polling menumpuk (anti-brutal polling)
 let _pendingCloudOps = 0;
 let _lastMutationAt = 0;
 let _mutationVersion = 0;
+let _syncFullPromise = null;
+let _lastFullSyncAt = 0;
+let _isSyncingSession = false;
+let _isSyncingProctor = false;
 
 function trackCloudOp(promise) {
   _pendingCloudOps++;
@@ -162,17 +166,35 @@ async function sbFetchAll(table, queryParams = 'select=*', pageSize = 1000) {
   return allRows;
 }
 
-// Sinkronisasi seluruh data dari Supabase PostgreSQL ke memori browser
-async function syncFromMySQL(callback) {
+// Sinkronisasi seluruh data dari Supabase PostgreSQL ke memori browser (dengan deduplikasi & anti-overlap)
+async function syncFromMySQL(callback, force = false) {
   if (!IS_CONFIGURED) {
     console.warn('Supabase belum dikonfigurasi di shared-cbt.js. Berjalan dalam mode lokal sementara.');
     if (typeof callback === 'function') callback(DB_CACHE);
     return;
   }
 
-  if (_cloudSaveTimer !== null || _pendingCloudOps > 0 || (Date.now() - _lastMutationAt) < 2000) return;
+  if (_cloudSaveTimer !== null || _pendingCloudOps > 0 || (Date.now() - _lastMutationAt) < 2000) {
+    if (typeof callback === 'function') callback(DB_CACHE);
+    return;
+  }
+
+  // Jika ada proses sinkronisasi penuh yang sedang berjalan, tunggu hasil yang sama (cegah dobel request)
+  if (_syncFullPromise) {
+    try { await _syncFullPromise; } catch (e) {}
+    if (typeof callback === 'function') callback(DB_CACHE);
+    return;
+  }
+
+  // Cooldown 5 detik untuk mencegah polling berulang tanpa jeda
+  if (!force && _lastFullSyncAt > 0 && (Date.now() - _lastFullSyncAt) < 5000) {
+    if (typeof callback === 'function') callback(DB_CACHE);
+    return;
+  }
+
   const startMutationVersion = _mutationVersion;
 
+  _syncFullPromise = (async () => {
   try {
     const [setRows, usrRows, queRows, sesRows] = await Promise.all([
       sbFetchAll('cbt_settings', 'id=eq.1&select=*'),
@@ -257,7 +279,7 @@ async function syncFromMySQL(callback) {
         shuffle_questions: DB_CACHE.settings.shuffleQuestions,
         shuffle_options: DB_CACHE.settings.shuffleOptions,
         show_review_after_submit: DB_CACHE.settings.showReviewAfterSubmit,
-        max_violations: 3,
+        max_violations: 0,
         subjects_list: getAllSubjectsList(DB_CACHE),
         updated_at: new Date().toISOString()
       });
@@ -331,7 +353,7 @@ async function syncFromMySQL(callback) {
         shuffleQuestions: sRow.shuffle_questions !== false,
         shuffleOptions: sRow.shuffle_options !== false,
         showReviewAfterSubmit: sRow.show_review_after_submit !== false,
-        maxViolations: 3,
+        maxViolations: 0,
         subjectsList: mergedMapelList.length > 0 ? mergedMapelList : getAllSubjectsList(DB_CACHE)
       },
       classesList,
@@ -373,24 +395,33 @@ async function syncFromMySQL(callback) {
     };
 
     DB_LAST_SYNCED_SNAPSHOT = JSON.parse(JSON.stringify(DB_CACHE));
+    _lastFullSyncAt = Date.now();
     try { localStorage.setItem(CACHE_KEY, JSON.stringify(DB_CACHE)); } catch (e) {}
-    if (typeof callback === 'function') callback(DB_CACHE);
 
     // Mode bersih tanpa auto-seed dummy (V2.5)
   } catch (err) {
     console.warn('Sinkronisasi Supabase tertunda:', err);
+  } finally {
+    _syncFullPromise = null;
   }
+  })();
+
+  await _syncFullPromise;
+  if (typeof callback === 'function') callback(DB_CACHE);
 }
 
-// Sinkronisasi ringan khusus 1 sesi siswa (hemat bandwidth untuk 100+ peserta)
-async function syncSessionOnly(studentId, callback) {
+// Sinkronisasi ringan khusus 1 sesi siswa (hemat bandwidth untuk 100+ peserta, anti-overlap)
+async function syncSessionOnly(studentId, callback, force = false) {
   if (!IS_CONFIGURED || !studentId) {
     if (typeof callback === 'function') callback(DB_CACHE.sessions[studentId] || null);
     return;
   }
-  if (_cloudSaveTimer !== null) return;
+  if (!force && typeof document !== 'undefined' && document.hidden) return;
+  if (_isSyncingSession || _cloudSaveTimer !== null || _pendingCloudOps > 0) return;
+  _isSyncingSession = true;
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/cbt_sessions?student_id=eq.${encodeURIComponent(studentId)}&select=*`, { headers: sbHeaders() });
+    const cols = 'student_id,name,kelas,id_kelas,ruang,status,extra_minutes,broadcast_msg,unblock_token';
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/cbt_sessions?student_id=eq.${encodeURIComponent(studentId)}&select=${cols}`, { headers: sbHeaders() });
     if (!res.ok) return;
     const rows = await res.json();
     if (Array.isArray(rows) && rows.length > 0) {
@@ -407,26 +438,30 @@ async function syncSessionOnly(studentId, callback) {
         extraMinutes: Number(r.extra_minutes || 0),
         broadcastMsg: r.broadcast_msg || '',
         unblockToken: r.unblock_token || (DB_CACHE.sessions[r.student_id]?.unblockToken || ''),
-        violations: Math.max(Number(r.violations || 0), Number(existing.violations || 0))
+        violations: 0
       };
       DB_CACHE.sessions[studentId] = merged;
       DB_LAST_SYNCED_SNAPSHOT.sessions = DB_LAST_SYNCED_SNAPSHOT.sessions || {};
       DB_LAST_SYNCED_SNAPSHOT.sessions[studentId] = JSON.parse(JSON.stringify(merged));
-      localStorage.setItem(CACHE_KEY, JSON.stringify(DB_CACHE));
+      try { localStorage.setItem(CACHE_KEY, JSON.stringify(DB_CACHE)); } catch (e) {}
       if (typeof callback === 'function') callback(merged);
     }
   } catch (err) {
     console.warn('Polling sesi siswa tertunda:', err);
+  } finally {
+    _isSyncingSession = false;
   }
 }
 
-// Sinkronisasi ringan seluruh sesi ujian + token untuk layar Proktor
-async function syncSessionsForProctor(callback) {
+// Sinkronisasi ringan seluruh sesi ujian + token untuk layar Proktor (anti-overlap)
+async function syncSessionsForProctor(callback, force = false) {
   if (!IS_CONFIGURED) {
     if (typeof callback === 'function') callback(DB_CACHE);
     return;
   }
-  if (_cloudSaveTimer !== null || _pendingCloudOps > 0 || (Date.now() - _lastMutationAt) < 2000) return;
+  if (!force && typeof document !== 'undefined' && document.hidden) return;
+  if (_isSyncingProctor || _cloudSaveTimer !== null || _pendingCloudOps > 0 || (Date.now() - _lastMutationAt) < 2000) return;
+  _isSyncingProctor = true;
   const startMutationVersion = _mutationVersion;
   try {
     const [setRows, sesRows] = await Promise.all([
@@ -470,6 +505,8 @@ async function syncSessionsForProctor(callback) {
     if (typeof callback === 'function') callback(DB_CACHE);
   } catch (err) {
     console.warn('Polling proktor tertunda:', err);
+  } finally {
+    _isSyncingProctor = false;
   }
 }
 
@@ -1226,8 +1263,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (typeof renderItemAnalysis === 'function') renderItemAnalysis();
     if (typeof renderWaliKelasRekap === 'function') renderWaliKelasRekap();
   };
+  // Sinkronisasi awal sekali saat halaman dibuka (polling brutal 3 detik dihapus agar hemat bandwidth & bebas lag)
   syncFromMySQL(refreshAllViews);
-  setInterval(() => syncFromMySQL(refreshAllViews), 3000);
 });
 
 // ============================================================================
